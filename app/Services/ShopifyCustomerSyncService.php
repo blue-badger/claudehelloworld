@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Customer;
+use App\Models\SyncJob;
 use Osiset\ShopifyApp\Contracts\ShopModel;
 use Gnikyt\BasicShopifyAPI\BasicShopifyAPI;
 use Gnikyt\BasicShopifyAPI\Options;
@@ -12,29 +13,60 @@ class ShopifyCustomerSyncService
 {
     public function syncCustomers(ShopModel $shop): int
     {
-        $api = $this->createApiClient($shop);
-        $customers = $this->fetchAllCustomers($api);
-        $syncedCount = 0;
+        $syncJob = SyncJob::create([
+            'type' => 'customers',
+            'status' => 'running',
+            'started_at' => now(),
+        ]);
 
-        foreach ($customers as $customerData) {
-            $this->syncCustomer($customerData);
-            $syncedCount++;
+        try {
+            \Log::info('Starting customer sync for shop', ['shop' => $shop->name, 'sync_job_id' => $syncJob->id]);
+            
+            $api = $this->createApiClient($shop);
+            $customers = $this->fetchAllCustomers($api);
+            
+            $syncJob->update(['total_items' => count($customers)]);
+            \Log::info('Fetched customers from Shopify', ['count' => count($customers), 'sync_job_id' => $syncJob->id]);
+            
+            $syncedCount = 0;
+
+            foreach ($customers as $customerData) {
+                $this->syncCustomer($customerData);
+                $syncedCount++;
+                $syncJob->update(['processed_items' => $syncedCount]);
+            }
+
+            $syncJob->update([
+                'status' => 'completed',
+                'completed_at' => now(),
+            ]);
+
+            \Log::info('Customer sync completed', ['synced_count' => $syncedCount, 'sync_job_id' => $syncJob->id]);
+            return $syncedCount;
+        } catch (\Exception $e) {
+            $syncJob->update([
+                'status' => 'failed',
+                'error_message' => $e->getMessage(),
+                'completed_at' => now(),
+            ]);
+            throw $e;
         }
-
-        return $syncedCount;
     }
 
     private function createApiClient(ShopModel $shop): BasicShopifyAPI
     {
         $options = new Options();
         $options->setVersion(config('shopify-app.api_version'));
+        $options->setApiSecret(config('shopify-app.api_secret'));
         
         $session = new Session(
             $shop->getDomain()->toNative(),
             $shop->password
         );
 
-        return new BasicShopifyAPI($options, $session);
+        $api = new BasicShopifyAPI($options);
+        $api->setSession($session);
+        return $api;
     }
 
     private function fetchAllCustomers(BasicShopifyAPI $api): array
@@ -49,7 +81,15 @@ class ShopifyCustomerSyncService
             }
 
             $response = $api->rest('GET', '/admin/api/' . config('shopify-app.api_version') . '/customers.json', $params);
-            $customers = $response['body']['customers'] ?? [];
+            \Log::info('Customer API response received', ['status' => $response['status'] ?? 'unknown', 'body_type' => gettype($response['body'])]);
+            
+            if (is_string($response['body'])) {
+                $responseBody = json_decode($response['body'], true);
+            } else {
+                $responseBody = $response['body']->toArray();
+            }
+            $customers = $responseBody['customers'] ?? [];
+            \Log::info('Customers in this batch', ['count' => count($customers)]);
             
             $allCustomers = array_merge($allCustomers, $customers);
             

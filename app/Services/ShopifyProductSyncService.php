@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Product;
+use App\Models\SyncJob;
 use Osiset\ShopifyApp\Contracts\ShopModel;
 use Gnikyt\BasicShopifyAPI\BasicShopifyAPI;
 use Gnikyt\BasicShopifyAPI\Options;
@@ -12,29 +13,60 @@ class ShopifyProductSyncService
 {
     public function syncProducts(ShopModel $shop): int
     {
-        $api = $this->createApiClient($shop);
-        $products = $this->fetchAllProducts($api);
-        $syncedCount = 0;
+        $syncJob = SyncJob::create([
+            'type' => 'products',
+            'status' => 'running',
+            'started_at' => now(),
+        ]);
 
-        foreach ($products as $productData) {
-            $this->syncProduct($productData);
-            $syncedCount++;
+        try {
+            \Log::info('Starting product sync for shop', ['shop' => $shop->name, 'sync_job_id' => $syncJob->id]);
+            
+            $api = $this->createApiClient($shop);
+            $products = $this->fetchAllProducts($api);
+            
+            $syncJob->update(['total_items' => count($products)]);
+            \Log::info('Fetched products from Shopify', ['count' => count($products), 'sync_job_id' => $syncJob->id]);
+            
+            $syncedCount = 0;
+
+            foreach ($products as $productData) {
+                $this->syncProduct($productData);
+                $syncedCount++;
+                $syncJob->update(['processed_items' => $syncedCount]);
+            }
+
+            $syncJob->update([
+                'status' => 'completed',
+                'completed_at' => now(),
+            ]);
+
+            \Log::info('Product sync completed', ['synced_count' => $syncedCount, 'sync_job_id' => $syncJob->id]);
+            return $syncedCount;
+        } catch (\Exception $e) {
+            $syncJob->update([
+                'status' => 'failed',
+                'error_message' => $e->getMessage(),
+                'completed_at' => now(),
+            ]);
+            throw $e;
         }
-
-        return $syncedCount;
     }
 
     private function createApiClient(ShopModel $shop): BasicShopifyAPI
     {
         $options = new Options();
         $options->setVersion(config('shopify-app.api_version'));
+        $options->setApiSecret(config('shopify-app.api_secret'));
         
         $session = new Session(
             $shop->getDomain()->toNative(),
             $shop->password
         );
 
-        return new BasicShopifyAPI($options, $session);
+        $api = new BasicShopifyAPI($options);
+        $api->setSession($session);
+        return $api;
     }
 
     private function fetchAllProducts(BasicShopifyAPI $api): array
@@ -48,14 +80,26 @@ class ShopifyProductSyncService
                 $params['page_info'] = $pageInfo;
             }
 
-            $response = $api->rest('GET', '/admin/api/' . config('shopify-app.api_version') . '/products.json', $params);
-            $products = $response['body']['products'] ?? [];
+            \Log::info('Making API request for products', ['params' => $params]);
             
-            $allProducts = array_merge($allProducts, $products);
-            
-            $pageInfo = $response['link']['next'] ?? null;
+            try {
+                $response = $api->rest('GET', '/admin/api/' . config('shopify-app.api_version') . '/products.json', $params);
+                \Log::info('API response received', ['status' => $response['status'] ?? 'unknown']);
+                
+                $responseBody = $response['body']->toArray();
+                $products = $responseBody['products'] ?? [];
+                \Log::info('Products in this batch', ['count' => count($products)]);
+                
+                $allProducts = array_merge($allProducts, $products);
+                
+                $pageInfo = $response['link']['next'] ?? null;
+            } catch (\Exception $e) {
+                \Log::error('API request failed', ['error' => $e->getMessage()]);
+                break;
+            }
         } while ($pageInfo);
 
+        \Log::info('Total products fetched', ['total' => count($allProducts)]);
         return $allProducts;
     }
 

@@ -11,7 +11,11 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        //
+        $middleware->validateCsrfTokens(except: [
+            'api/sync-products',
+            'api/sync-customers',
+            'api/sync-status'
+        ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
         //
